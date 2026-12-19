@@ -62,6 +62,7 @@ if primary { try? "\(getpid())".write(toFile: pidPath, atomically: true, encodin
     var current: URL?
     var watcher: DispatchSourceFileSystemObject?
     var reloadPending = false
+    var loadedStamp: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.titlebarAppearsTransparent = true
@@ -99,11 +100,25 @@ if primary { try? "\(getpid())".write(toFile: pidPath, atomically: true, encodin
 
     func isPDF(_ u: URL) -> Bool { u.pathExtension.lowercased() == "pdf" }
 
+    // Read the whole file into memory: PDFKit otherwise pulls pages lazily from disk,
+    // and typst rewrites the file in place, leaving pages blank or flickering.
+    func loadPDF(_ u: URL) -> PDFDocument? {
+        guard let data = try? Data(contentsOf: u), let doc = PDFDocument(data: data), doc.pageCount > 0 else { return nil }
+        return doc
+    }
+
+    // mtime + size, so events that don't change content (or repeat) don't re-render.
+    func stamp(_ u: URL) -> String? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: u.path) else { return nil }
+        return "\((a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)-\(a[.size] as? Int ?? 0)"
+    }
+
     func show(_ u: URL) {
         current = u
+        loadedStamp = stamp(u)
         if isPDF(u) {
             window.contentView = pdfView
-            pdfView.document = PDFDocument(url: u)
+            pdfView.document = loadPDF(u)
         } else {
             window.contentView = preview
             preview.previewItem = u as NSURL
@@ -134,7 +149,7 @@ if primary { try? "\(getpid())".write(toFile: pidPath, atomically: true, encodin
             return
         }
         let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename, .attrib], queue: .main)
+            fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename], queue: .main)
         src.setEventHandler {
             MainActor.assumeIsolated {
                 if !src.data.isDisjoint(with: [.delete, .rename]) {
@@ -166,9 +181,11 @@ if primary { try? "\(getpid())".write(toFile: pidPath, atomically: true, encodin
     // Refresh in place without raising the window, so the editor keeps focus.
     func reload() {
         guard let u = current else { return }
+        let st = stamp(u)
+        guard st != loadedStamp else { return }
         if isPDF(u) {
             // A half-written PDF fails to parse; the next write event retries.
-            guard let doc = PDFDocument(url: u), doc.pageCount > 0 else { return }
+            guard let doc = loadPDF(u) else { return }
             let dest = pdfView.currentDestination
             let idx = dest?.page.flatMap { pdfView.document?.index(for: $0) } ?? 0
             let point = dest?.point ?? .zero
@@ -183,6 +200,7 @@ if primary { try? "\(getpid())".write(toFile: pidPath, atomically: true, encodin
             preview.previewItem = nil
             preview.previewItem = u as NSURL
         }
+        loadedStamp = st
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
