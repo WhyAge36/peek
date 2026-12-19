@@ -40,8 +40,13 @@ if ProcessInfo.processInfo.environment["PEEK_CHILD"] == nil {
         posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0)
     }
     let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
-    let argv = [exe] + (newInstance ? ["-n"] : []) + [url.path]
-    var cargv = argv.map { strdup($0) } + [nil]
+    // Build with append rather than `+`/array literals: a Swift optimizer bug in some
+    // toolchains miscompiles `[String] + (cond ? ["-n"] : [])` and corrupts the strings.
+    var argv = [exe]
+    if newInstance { argv.append("-n") }
+    argv.append(url.path)
+    var cargv: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) }
+    cargv.append(nil)
     var pid: pid_t = 0
     let rc = posix_spawn(&pid, exe, &actions, &attr, &cargv, environ)
     if rc != 0 { fail("peek: spawn failed: \(String(cString: strerror(rc)))") }
