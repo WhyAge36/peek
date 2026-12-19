@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 import Quartz
 
 let openNote = Notification.Name("peek.open")
@@ -57,6 +58,10 @@ if primary { try? "\(getpid())".write(toFile: pidPath, atomically: true, encodin
         styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
         backing: .buffered, defer: false)
     let preview = QLPreviewView(frame: .zero, style: .normal)!
+    let pdfView = PDFView()
+    var current: URL?
+    var watcher: DispatchSourceFileSystemObject?
+    var reloadPending = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.titlebarAppearsTransparent = true
@@ -67,7 +72,8 @@ if primary { try? "\(getpid())".write(toFile: pidPath, atomically: true, encodin
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         preview.autoresizingMask = [.width, .height]
-        window.contentView = preview
+        pdfView.autoresizingMask = [.width, .height]
+        pdfView.autoScales = true
         show(url)
         window.center()
 
@@ -91,8 +97,18 @@ if primary { try? "\(getpid())".write(toFile: pidPath, atomically: true, encodin
         show(URL(fileURLWithPath: path))
     }
 
+    func isPDF(_ u: URL) -> Bool { u.pathExtension.lowercased() == "pdf" }
+
     func show(_ u: URL) {
-        preview.previewItem = u as NSURL
+        current = u
+        if isPDF(u) {
+            window.contentView = pdfView
+            pdfView.document = PDFDocument(url: u)
+        } else {
+            window.contentView = preview
+            preview.previewItem = u as NSURL
+        }
+        watch(u)
         window.title = u.lastPathComponent
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -100,6 +116,72 @@ if primary { try? "\(getpid())".write(toFile: pidPath, atomically: true, encodin
         let id = window.windowNumber
         DispatchQueue.global().async {
             _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/env"), arguments: ["yabai", "-m", "window", "--focus", "\(id)"])
+        }
+    }
+
+    // kqueue vnode watch: no polling, the kernel wakes us only when the file changes.
+    func watch(_ u: URL, retries: Int = 20) {
+        watcher?.cancel()
+        watcher = nil
+        let fd = Darwin.open(u.path, O_EVTONLY)
+        guard fd >= 0 else {
+            // File is briefly missing during an atomic replace; try again shortly.
+            if retries > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    MainActor.assumeIsolated { if self.current == u { self.watch(u, retries: retries - 1) } }
+                }
+            }
+            return
+        }
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename, .attrib], queue: .main)
+        src.setEventHandler {
+            MainActor.assumeIsolated {
+                if !src.data.isDisjoint(with: [.delete, .rename]) {
+                    // Inode replaced: re-attach to whatever now lives at the path.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        MainActor.assumeIsolated { if self.current == u { self.watch(u) } }
+                    }
+                }
+                self.scheduleReload()
+            }
+        }
+        src.setCancelHandler { close(fd) }
+        src.resume()
+        watcher = src
+    }
+
+    // Coalesce bursts of write events (truncate + several writes) into one render.
+    func scheduleReload() {
+        guard !reloadPending else { return }
+        reloadPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            MainActor.assumeIsolated {
+                self.reloadPending = false
+                self.reload()
+            }
+        }
+    }
+
+    // Refresh in place without raising the window, so the editor keeps focus.
+    func reload() {
+        guard let u = current else { return }
+        if isPDF(u) {
+            // A half-written PDF fails to parse; the next write event retries.
+            guard let doc = PDFDocument(url: u), doc.pageCount > 0 else { return }
+            let dest = pdfView.currentDestination
+            let idx = dest?.page.flatMap { pdfView.document?.index(for: $0) } ?? 0
+            let point = dest?.point ?? .zero
+            let scale = pdfView.scaleFactor
+            let auto = pdfView.autoScales
+            pdfView.document = doc
+            if !auto { pdfView.scaleFactor = scale }
+            if let page = doc.page(at: min(idx, doc.pageCount - 1)) {
+                pdfView.go(to: PDFDestination(page: page, at: point))
+            }
+        } else {
+            preview.previewItem = nil
+            preview.previewItem = u as NSURL
         }
     }
 
